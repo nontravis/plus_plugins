@@ -51,12 +51,20 @@ private:
 
   WRL::ComPtr<DataTransfer::IDataTransferManager> GetDataTransferManager();
 
+  // Unregisters the handler of the previous share, which would otherwise keep
+  // answering the requests of every later one.
+  void RemoveDataRequestedHandler();
+
   void HandleMethodCall(
       const flutter::MethodCall<flutter::EncodableValue> &method_call,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
 
   static HRESULT GetStorageFileFromPath(wchar_t *path,
                                         WindowsStorage::IStorageFile **file);
+
+  // Opens every file of |paths_| into |storage_items_|. Fails if any of them
+  // can not be opened.
+  HRESULT OpenStorageItems();
 
   static std::wstring SharePlusWindowsPlugin::Utf16FromUtf8(std::string string);
 
@@ -65,17 +73,21 @@ private:
       nullptr;
   WRL::ComPtr<DataTransfer::IDataTransferManager> data_transfer_manager_ =
       nullptr;
-  EventRegistrationToken data_transfer_manager_token_;
+  EventRegistrationToken data_transfer_manager_token_ = {};
 
   // Present here to keep |std::string| in memory until data request callback
   // from |IDataTransferManager| takes place.
-  // Subsequent calls on the platform channel will overwrite the existing value.
+  // Every share call resets all of them, so nothing of an earlier share stays.
   std::optional<std::string> share_text_ = std::nullopt;
   std::optional<std::string> share_uri_ = std::nullopt;
   std::optional<std::string> share_subject_ = std::nullopt;
   std::optional<std::string> share_title_ = std::nullopt;
   std::vector<std::string> paths_ = {};
   std::vector<std::string> mime_types_ = {};
+  // Null when there are no files to share.
+  WRL::ComPtr<
+      WindowsFoundation::Collections::IIterable<WindowsStorage::IStorageItem *>>
+      storage_items_ = nullptr;
 };
 
 } // namespace share_plus_windows

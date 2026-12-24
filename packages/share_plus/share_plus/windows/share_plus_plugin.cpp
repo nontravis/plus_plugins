@@ -4,6 +4,8 @@
 #include <flutter/plugin_registrar_windows.h>
 #include <flutter/standard_method_codec.h>
 
+#include <algorithm>
+
 #include "vector.h"
 
 namespace share_plus_windows {
@@ -28,12 +30,16 @@ SharePlusWindowsPlugin::SharePlusWindowsPlugin(
     : registrar_(registrar) {}
 
 SharePlusWindowsPlugin::~SharePlusWindowsPlugin() {
+  RemoveDataRequestedHandler();
+  if (data_transfer_manager_interop_ != nullptr) {
+    data_transfer_manager_interop_.Reset();
+  }
+}
+
+void SharePlusWindowsPlugin::RemoveDataRequestedHandler() {
   if (data_transfer_manager_ != nullptr) {
     data_transfer_manager_->remove_DataRequested(data_transfer_manager_token_);
     data_transfer_manager_.Reset();
-  }
-  if (data_transfer_manager_interop_ != nullptr) {
-    data_transfer_manager_interop_.Reset();
   }
 }
 
@@ -82,7 +88,7 @@ HRESULT SharePlusWindowsPlugin::GetStorageFileFromPath(
         if (FAILED(hr) || status != AsyncStatus::Completed) {
           info->get_ErrorCode(&hr);
         } else {
-          async_operation->GetResults(file);
+          hr = async_operation->GetResults(file);
         }
       }
     }
@@ -90,13 +96,57 @@ HRESULT SharePlusWindowsPlugin::GetStorageFileFromPath(
   return hr;
 }
 
+HRESULT SharePlusWindowsPlugin::OpenStorageItems() {
+  if (paths_.empty()) {
+    return S_OK;
+  }
+  auto items = WRL::Make<Vector<WindowsStorage::IStorageItem *>>();
+  if (items == nullptr) {
+    return E_OUTOFMEMORY;
+  }
+  for (const std::string &path : paths_) {
+    auto native_path = Utf16FromUtf8(path);
+    // |GetFileFromPathAsync| does not accept forward slashes.
+    std::replace(native_path.begin(), native_path.end(), L'/', L'\\');
+    WRL::ComPtr<WindowsStorage::IStorageFile> file;
+    HRESULT hr = GetStorageFileFromPath(native_path.data(), &file);
+    if (FAILED(hr)) {
+      return hr;
+    }
+    // A canceled operation has no file and may have no error code.
+    if (file == nullptr) {
+      return E_FAIL;
+    }
+    WRL::ComPtr<WindowsStorage::IStorageItem> item;
+    hr = file.As(&item);
+    if (FAILED(hr)) {
+      return hr;
+    }
+    hr = items->Append(item.Get());
+    if (FAILED(hr)) {
+      return hr;
+    }
+  }
+  return items.As(&storage_items_);
+}
+
 void SharePlusWindowsPlugin::HandleMethodCall(
     const flutter::MethodCall<flutter::EncodableValue> &method_call,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   // Handle the share method.
   if (method_call.method_name().compare(kShare) == 0) {
-    auto data_transfer_manager = GetDataTransferManager();
     auto args = std::get<flutter::EncodableMap>(*method_call.arguments());
+
+    // An argument that is absent from this call must not keep the value of an
+    // earlier one.
+    RemoveDataRequestedHandler();
+    share_text_.reset();
+    share_subject_.reset();
+    share_uri_.reset();
+    share_title_.reset();
+    paths_.clear();
+    mime_types_.clear();
+    storage_items_.Reset();
 
     // Extract the text, subject, uri, title, paths and mimeTypes from the arguments
     if (auto text_value = std::get_if<std::string>(
@@ -117,24 +167,31 @@ void SharePlusWindowsPlugin::HandleMethodCall(
     }
     if (auto paths = std::get_if<flutter::EncodableList>(
       &args[flutter::EncodableValue("paths")])) {
-      paths_.clear();
       for (auto& path : *paths) {
         paths_.emplace_back(std::get<std::string>(path));
       }
     }
     if (auto mime_types = std::get_if<flutter::EncodableList>(
       &args[flutter::EncodableValue("mimeTypes")])) {
-      mime_types_.clear();
       for (auto& mime_type : *mime_types) {
         mime_types_.emplace_back(std::get<std::string>(mime_type));
       }
     }
 
+    // Open the files before the share window, while the caller can still be
+    // told about a failure.
+    if (FAILED(OpenStorageItems())) {
+      result->Error("Share failed", "A file to share could not be opened");
+      return;
+    }
+
+    auto data_transfer_manager = GetDataTransferManager();
+
     // Create the share callback
     auto callback = WRL::Callback<WindowsFoundation::ITypedEventHandler<
         DataTransfer::DataTransferManager *,
         DataTransfer::DataRequestedEventArgs *>>(
-        [&](auto &&, DataTransfer::IDataRequestedEventArgs *e) {
+        [this](auto &&, DataTransfer::IDataRequestedEventArgs *e) {
           using Microsoft::WRL::Wrappers::HStringReference;
           WRL::ComPtr<DataTransfer::IDataRequest> request;
           e->get_Request(&request);
@@ -176,18 +233,9 @@ void SharePlusWindowsPlugin::HandleMethodCall(
           }
 
           // Add files to the data.
-          Vector<WindowsStorage::IStorageItem*> storage_items;
-          for (const std::string& path : paths_) {
-            auto str = Utf16FromUtf8(path);
-            wchar_t* ptr = const_cast<wchar_t*>(str.c_str());
-            WindowsStorage::IStorageFile* file = nullptr;
-            if (SUCCEEDED(GetStorageFileFromPath(ptr, &file)) &&
-              file != nullptr) {
-              storage_items.Append(
-                reinterpret_cast<WindowsStorage::IStorageItem*>(file));
-            }
+          if (storage_items_ != nullptr) {
+            data->SetStorageItemsReadOnly(storage_items_.Get());
           }
-          data->SetStorageItemsReadOnly(&storage_items);
 
           return S_OK;
         });
